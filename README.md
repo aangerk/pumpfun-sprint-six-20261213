@@ -18,8 +18,14 @@ recent buyers, ≥ 4 distinct non-creator buyers in total, sells by others
 0.05 SOL buy per coin, no adds. Exit at +20% take-profit, −8% stop, a
 trailing stop once up 10% (exit on a 6% fall from the best value), a
 150-slot hold cap, or immediately when the creator sells or the recent flow
-turns hard negative (< −0.5 SOL over 15 slots). Tiny 0.01 SOL probe round
-trips keep the 20-coin guardrail on pace. Full detail: [STRATEGY.md](STRATEGY.md).
+turns hard negative (< −0.5 SOL over 15 slots).
+
+Two risk guards sit on top of the entries: at most 3 strategy positions
+open at once (worst-case exposure 0.15 SOL), and after 3 consecutive
+stop-loss exits, new entries pause for 300 slots so a choppy regime
+cannot bleed the account one 0.05 SOL trade at a time. Tiny 0.01 SOL
+probe round trips keep the 20-coin guardrail on pace. Full detail:
+[STRATEGY.md](STRATEGY.md).
 
 ## Files
 

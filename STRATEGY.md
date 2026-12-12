@@ -26,7 +26,27 @@ A coin becomes a candidate on its CreateEvent and is decided in the window
 - ≥ 4 distinct non-creator buyers in total; sells by others ≤ 50% of buys;
 - creator has not sold;
 - size: min(0.05 SOL, 1% of the real SOL reserve), at least 0.01 SOL;
-- at most 5 open positions, cash must cover the buy plus tx fees.
+- at most 3 concurrent strategy positions (the harness allows 5; the
+  headroom stays reserved for probe round trips), cash must cover the
+  buy plus tx fees.
+
+### Risk guards (V4)
+
+Two guards sit on top of the entries; neither changes the per-coin
+filters above:
+
+- **Concurrency cap.** At most 3 strategy positions open at once, so
+  worst-case simultaneous exposure is 3 × 0.05 SOL = 0.15 SOL — even a
+  total wipeout of every open trade stays far inside the 50% drawdown
+  guardrail.
+- **Stop-out streak pause.** Exits are classified by reason. A
+  take-profit or trailing-stop exit resets the streak; a stop-loss
+  increments it; structural exits (creator sold, stale tape, hard
+  negative flow, hold cap) leave it unchanged. After 3 consecutive
+  stop-losses, new entries pause for 300 slots. In a choppy regime the
+  same adverse tape keeps triggering entries; the pause lets that
+  regime pass instead of bleeding 0.05 SOL at a time. Probes are
+  exempt — they are guardrail plumbing, not directional bets.
 
 ## Exit (full position)
 
@@ -59,7 +79,13 @@ the guardrail instead of the main tier's edge. At most one probe in flight.
   +20%/−8%, trail arm +10%/6%, sell ratio ≤60%): **−0.198 SOL**, win rate
   23.2%, 112 coins, max drawdown 2.18%.
 - V3 (V2 + sell ratio tightened to ≤50% of buys): **−0.183 SOL**, win rate
-  22.5%, 102 coins, max drawdown 2.03%. Kept as final.
+  22.5%, 102 coins, max drawdown 2.03%. Kept as the base parameters.
+- V4 (V3 + risk guards: 3-position concurrency cap, 3-stop streak →
+  300-slot entry pause, exit-reason tracking): **−0.183 SOL** — identical
+  action log to V3 on the dev window, i.e. neither guard bound during
+  the 24h dev replay. They are insurance for the unseen final window,
+  where correlated losers are the main way this style of bot blows up.
+  Kept as final.
 
 Honest read: on the dev window this bot still loses a little (below
 hold-cash), with a tiny drawdown — it is not a proven winner, and the
@@ -76,7 +102,7 @@ no environment, no I/O beyond the protocol. Iteration only over
 insertion-ordered maps and sets. The two graded executions must produce
 byte-identical action logs.
 
-## Dev-window results (final parameters, V3)
+## Dev-window results (final parameters, V4)
 
 `grade-local --driver process --worktree` on the kit's 24h dev window
 (1222 coins, 128,058 events), run twice independently:
@@ -88,4 +114,10 @@ byte-identical action logs.
 - top 3 coins made 31% of the gains; without them net PnL −0.25 SOL
 - **guardrails met** (102 coins hold a round trip ≥ 0.01 SOL, drawdown ok)
 - L1 regrade reproduced byte for byte (deterministic)
-- action_log_sha256 `a69821a0d0b49b896fcd46604ba8c4e4525c187df5b5c88fad2c66a69c62cb65` (identical on both independent runs)
+- action_log_sha256 `a69821a0d0b49b896fcd46604ba8c4e4525c187df5b5c88fad2c66a69c62cb65` (identical on both independent runs, and identical to V3 — the V4 guards did not bind on this window)
+
+Note on the V4 revision: the guards were verified by two independent
+`grade-local` runs after the edit. Because the action log is unchanged,
+the dev-window numbers above are exactly V3's; the guards only change
+behavior in tapes where entries cluster or stop-outs streak — precisely
+the conditions a fresh 6-hour final window can produce.

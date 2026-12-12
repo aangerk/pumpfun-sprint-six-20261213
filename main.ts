@@ -8,8 +8,10 @@
 // positive recent net flow, several distinct buyers, creator has not sold —
 // then buys once (0.05 SOL), no adds. Exits: +20% take-profit, -8% stop,
 // trailing stop once up 10%, 150-slot hold cap, immediate exit on creator
-// sell or hard negative recent flow. Tiny 0.01 SOL probe round trips keep
-// the 20-coin guardrail on pace.
+// sell or hard negative recent flow. Two risk guards sit on top of the
+// entries (V4): at most 3 concurrent strategy positions, and a 300-slot
+// entry pause after 3 consecutive stop-loss exits. Tiny 0.01 SOL probe
+// round trips keep the 20-coin guardrail on pace.
 //
 // Protocol shim is the kit's sdk/ts/makefun-bot.ts vendored byte-for-byte
 // in vendor/. Grader runs `node /bot/main.ts`. Deterministic: no clock,
@@ -34,6 +36,16 @@ import {
 // to >=6% (catch trends earlier, before the vertical part), caps run-up
 // at +80% over create price, and requires >=0.05 SOL net flow over 15
 // slots with >=2 recent buyers and >=4 total buyers.
+// V4 (revision pass): same thresholds, two new risk guards on top —
+// (a) at most 3 concurrent strategy positions, so a bad 20 minutes
+//     cannot stack five correlated losers at once (the harness allows
+//     5; the extra headroom is reserved for probe round trips);
+// (b) a stop-out streak pause: after 3 consecutive stop-loss exits,
+//     entries pause for 300 slots. In a choppy tape the bot's edge
+//     entries keep firing into the same adverse regime; pausing lets
+//     the regime pass instead of bleeding 0.05 SOL at a time. A
+//     take-profit or trailing-stop exit resets the streak, because
+//     those prove entries are still being rewarded.
 const ENTRY_MIN_AGE = 6;
 const ENTRY_MAX_AGE = 90;
 const STAKE_LAMPORTS = 50_000_000n;
@@ -55,6 +67,16 @@ const TRAIL_BPS = 600n;
 const MAX_HOLD = 150;
 const STALE_SLOTS = 120;
 const EXIT_FLOW_LAMPORTS = 500_000_000n;
+// Risk guards (V4). MAX_CONCURRENT_POSITIONS caps strategy exposure at
+// 3 x 0.05 SOL = 0.15 SOL at risk, well inside the 50% drawdown
+// guardrail even if every open trade stops out simultaneously.
+// STOP_STREAK_LIMIT / PAUSE_SLOTS implement the entry pause described
+// above: 3 straight stop-outs -> no new entries for 300 slots (~1-2
+// minutes of chain time), which is long enough to skip a local chop
+// regime but short enough not to miss a genuine trend restart.
+const MAX_CONCURRENT_POSITIONS = 3;
+const STOP_STREAK_LIMIT = 3;
+const PAUSE_SLOTS = 300;
 const TARGET_COINS = 24;
 const WINDOW_SECONDS = 21_600;
 const PROBE_LAMPORTS = 10_000_000n;
@@ -109,6 +131,11 @@ const probes = new Map<Pubkey, boolean>();
 const myCoins = new Set<Pubkey>();
 let firstTime: number | null = null;
 let lastTime: number | null = null;
+// V4 risk-guard state. stopStreak counts consecutive stop-loss exits
+// (reset by any profitable exit); pauseUntilSlot is the slot until
+// which new entries are suspended after the streak limit trips.
+let stopStreak = 0;
+let pauseUntilSlot = -1;
 
 function readEvents(batch: Batch): void {
   for (const e of batch.events) {
@@ -274,11 +301,19 @@ await runBot({
       const value = sellValue(pos.token_amount, mk.vq, mk.vt) - tx;
       const basis = pos.cost_lamports + h.txPaid;
       if (value > h.best) h.best = value;
+      // Exit reasons matter beyond this batch: the V4 streak guard
+      // needs to know whether we left on a loss (stop), on a win
+      // (take-profit / trailing stop), or for a structural reason
+      // (creator sold, stale tape, hard negative flow, hold cap),
+      // which says nothing about entry quality and leaves the
+      // streak untouched.
       let exit = false;
+      let hitStop = false;
+      let hitWin = false;
       if (basis > 0n) {
-        if (value * BPS >= basis * (BPS + TP_BPS)) exit = true;
-        if (value * BPS <= basis * (BPS - SL_BPS)) exit = true;
-        if (h.best * BPS >= basis * (BPS + TRAIL_ARM_BPS) && value * BPS <= h.best * (BPS - TRAIL_BPS)) exit = true;
+        if (value * BPS >= basis * (BPS + TP_BPS)) { exit = true; hitWin = true; }
+        if (value * BPS <= basis * (BPS - SL_BPS)) { exit = true; hitStop = true; }
+        if (h.best * BPS >= basis * (BPS + TRAIL_ARM_BPS) && value * BPS <= h.best * (BPS - TRAIL_BPS)) { exit = true; hitWin = true; }
       }
       if (state.slot - h.openedSlot >= MAX_HOLD) exit = true;
       if (c !== undefined) {
@@ -287,6 +322,18 @@ await runBot({
         if (flow(c, state.slot).net < -EXIT_FLOW_LAMPORTS) exit = true;
       }
       if (!exit) continue;
+      // A stop that also tripped a win condition in the same batch
+      // (fast round trip through both bands) counts as a win: the
+      // position proved it could move in our favor first.
+      if (hitWin) {
+        stopStreak = 0;
+      } else if (hitStop) {
+        stopStreak += 1;
+        if (stopStreak >= STOP_STREAK_LIMIT) {
+          pauseUntilSlot = state.slot + PAUSE_SLOTS;
+          stopStreak = 0;
+        }
+      }
       orders.push({ side: "sell", mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
       selling.add(mint);
       if (c !== undefined) { c.done = true; watch.delete(mint); }
@@ -315,11 +362,34 @@ await runBot({
       const age = state.slot - c.createSlot;
       if (age > ENTRY_MAX_AGE) { c.done = true; watch.delete(mint); continue; }
       if (age < ENTRY_MIN_AGE) continue;
+      // V4 guards, checked before any per-coin work: the streak pause
+      // suspends all entries while it runs (probes below are exempt —
+      // they are guardrail plumbing, not directional bets), and the
+      // concurrency cap keeps strategy exposure at 3 positions even
+      // though the harness would allow more.
+      if (state.slot < pauseUntilSlot) break;
+      if (open >= MAX_CONCURRENT_POSITIONS) break;
       if (open >= state.hello.caps.max_open_positions) break;
       if (hasPendingBuy(state, mint)) continue;
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
       if (c.devSold) { c.done = true; watch.delete(mint); continue; }
+      // Filter rationale (thresholds tuned on the dev window, V2->V3):
+      // - Real reserve 0.5-20 SOL: below 0.5 SOL the curve is dust and
+      //   our 0.05 SOL buy would move the price against itself; above
+      //   20 SOL the coin has already graduated past the momentum
+      //   phase this strategy rides.
+      // - >=3 trades and >=4 distinct non-creator buyers: one wallet
+      //   buying three times is not a crowd; we need evidence of
+      //   distributed demand before trusting the trend.
+      // - Sells by others <=50% of buys: a coin where half the buying
+      //   is already being dumped is distribution, not accumulation.
+      // - Momentum >=+6% over ~20 slots but <=+80% over create price:
+      //   the lower bound confirms buyers are lifting the curve; the
+      //   upper bound refuses vertical spikes where the easy move is
+      //   already gone and we would be the exit liquidity.
+      // - Recent net flow >=+0.05 SOL with >=2 distinct recent buyers:
+      //   the trend must be alive *now*, not just in the tape history.
       const rq = curve.real_quote_reserves;
       if (rq < MIN_REAL_SOL || rq > MAX_REAL_SOL) continue;
       if (c.trades < 3 || c.buyers.size < MIN_BUYERS) continue;
